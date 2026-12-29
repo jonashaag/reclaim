@@ -10,7 +10,7 @@ use crate::{interrupted, size, sys};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,7 +139,7 @@ impl<'a> Runner<'a> {
     /// so only now does the private size of `fd` show files outside the scanned paths that share
     /// some of the blocks. Returns 0 if this cannot be determined.
     fn shared_elsewhere(&self, fd: &OwnedFd, owned: u64) -> u64 {
-        let attrs = || sys::fd_file_attrs(fd.as_raw_fd());
+        let attrs = || sys::fd_file_attrs(fd.as_fd());
         let Ok(mut a) = attrs() else {
             return 0;
         };
@@ -160,7 +160,7 @@ impl<'a> Runner<'a> {
         }
         // The private size only counts the data fork, which is empty for a compressed file. The
         // allocation also includes the resource fork, which holds the compressed data.
-        if sys::fstat(fd.as_raw_fd()).is_ok_and(|st| st.st_flags & libc::UF_COMPRESSED != 0) {
+        if sys::fstat(fd.as_fd()).is_ok_and(|st| st.st_flags & libc::UF_COMPRESSED != 0) {
             return 0;
         }
         owned.saturating_sub(a.private_size)
@@ -727,7 +727,7 @@ mod tests {
         std::fs::write(base.join("outside"), text(MIB as usize, 1)).unwrap();
         let src = sys::open(&base.join("outside"), libc::O_RDONLY).unwrap();
         let dir = sys::open(&root, libc::O_RDONLY | libc::O_DIRECTORY).unwrap();
-        sys::fclonefileat(src.as_raw_fd(), dir.as_raw_fd(), c"a").unwrap();
+        sys::fclonefileat(src.as_fd(), dir.as_fd(), c"a").unwrap();
         let a = std::fs::OpenOptions::new()
             .write(true)
             .open(root.join("a"))
@@ -819,7 +819,7 @@ mod tests {
         std::fs::write(cache.join("file"), &data).unwrap();
         let cached = sys::open(&cache.join("file"), libc::O_RDONLY).unwrap();
         let dir = sys::open(&env, libc::O_RDONLY | libc::O_DIRECTORY).unwrap();
-        sys::fclonefileat(cached.as_raw_fd(), dir.as_raw_fd(), c"a").unwrap();
+        sys::fclonefileat(cached.as_fd(), dir.as_fd(), c"a").unwrap();
         let a = std::fs::OpenOptions::new()
             .write(true)
             .open(env.join("a"))
@@ -828,7 +828,7 @@ mod tests {
         a.sync_all().unwrap();
         drop(a);
         let a = sys::open(&env.join("a"), libc::O_RDONLY).unwrap();
-        sys::fclonefileat(a.as_raw_fd(), dir.as_raw_fd(), c"b").unwrap();
+        sys::fclonefileat(a.as_fd(), dir.as_fd(), c"b").unwrap();
         let attrs = sys::file_attrs(&env.join("a")).unwrap();
         assert_eq!((attrs.clone_refcnt, attrs.private_size), (2, 0));
         (base, data)
@@ -863,7 +863,7 @@ mod tests {
         // A second partial clone of the cache, which shares its blocks with no file under `root`.
         let cached = sys::open(&base.join("cache/file"), libc::O_RDONLY).unwrap();
         let dir = sys::open(&root, libc::O_RDONLY | libc::O_DIRECTORY).unwrap();
-        sys::fclonefileat(cached.as_raw_fd(), dir.as_raw_fd(), c"c").unwrap();
+        sys::fclonefileat(cached.as_fd(), dir.as_fd(), c"c").unwrap();
         let c = std::fs::OpenOptions::new()
             .write(true)
             .open(root.join("c"))

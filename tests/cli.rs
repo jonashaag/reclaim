@@ -1,9 +1,7 @@
 //! Runs the binary on a directory tree with duplicates, compressible and incompressible files and
 //! files it must not touch, and checks that every file still reads and looks the same.
 
-use std::ffi::CString;
 use std::os::macos::fs::MetadataExt as _;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,38 +40,16 @@ fn random(len: usize) -> Vec<u8> {
 }
 
 fn xattrs(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let c = CString::new(path.as_os_str().as_bytes()).unwrap();
     let mut names = vec![0u8; 4096];
-    // SAFETY: `c` is NUL-terminated, the kernel writes at most `names.len()` bytes to `names`, and
-    // both outlive the call.
-    let n = unsafe {
-        libc::listxattr(
-            c.as_ptr(),
-            names.as_mut_ptr().cast(),
-            names.len(),
-            libc::XATTR_NOFOLLOW,
-        )
-    };
+    let n = rustix::fs::llistxattr(path, &mut names[..]).unwrap_or(0);
     let mut out = Vec::new();
-    for name in names[..n.max(0) as usize]
+    for name in names[..n]
         .split(|&b| b == 0)
         .filter(|n| !n.is_empty() && *n != b"com.apple.provenance")
     {
-        let cn = CString::new(name).unwrap();
         let mut v = vec![0u8; 65536];
-        // SAFETY: `c` and `cn` are NUL-terminated, the kernel writes at most `v.len()` bytes to `v`,
-        // and all three outlive the call.
-        let m = unsafe {
-            libc::getxattr(
-                c.as_ptr(),
-                cn.as_ptr(),
-                v.as_mut_ptr().cast(),
-                v.len(),
-                0,
-                libc::XATTR_NOFOLLOW,
-            )
-        };
-        v.truncate(m.max(0) as usize);
+        let m = rustix::fs::lgetxattr(path, name, &mut v[..]).unwrap_or(0);
+        v.truncate(m);
         out.push((name.to_vec(), v));
     }
     out.sort();

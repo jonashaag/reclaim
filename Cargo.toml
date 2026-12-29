@@ -12,6 +12,7 @@ blake3 = "1.8.7"
 clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2.191"
 rayon = "1.12.0"
+rustix = { version = "1.1.7", features = ["fs", "process"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"

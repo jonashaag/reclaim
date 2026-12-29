@@ -10,7 +10,7 @@ use crate::sys::{self, Timespec};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -44,7 +44,7 @@ impl<'a> DirFd<'a> {
             &dir.path,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY,
         )?;
-        let st = sys::fstat(fd.as_raw_fd())?;
+        let st = sys::fstat(fd.as_fd())?;
         if st.st_ino != dir.ino || st.st_dev as u32 != dir.dev {
             return Err(changed());
         }
@@ -56,8 +56,8 @@ impl<'a> DirFd<'a> {
         })
     }
 
-    pub fn raw(&self) -> RawFd {
-        self.fd.as_raw_fd()
+    pub fn raw(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 
     /// Opens the file `name` in this directory for reading, refusing symlinks.
@@ -107,7 +107,7 @@ impl<'d> Tmp<'d> {
                 Err(e) => return Err(e),
             }
         };
-        let st = match sys::fstat(fd.as_raw_fd()) {
+        let st = match sys::fstat(fd.as_fd()) {
             Ok(st) => st,
             Err(e) => {
                 let _ = dir.modify(|| sys::unlinkat(dir.raw(), &name));
@@ -121,8 +121,8 @@ impl<'d> Tmp<'d> {
             done: false,
         };
         // A clone has the mode of its source, which may deny writing extended attributes.
-        sys::fchmod(fd.as_raw_fd(), 0o600)?;
-        sys::set_xattr(fd.as_raw_fd(), TMP_XATTR, b"", 0, 0)?;
+        sys::fchmod(fd.as_fd(), 0o600)?;
+        sys::set_xattr(fd.as_fd(), TMP_XATTR, b"", 0, 0)?;
         Ok((tmp, fd))
     }
 
@@ -140,7 +140,7 @@ impl<'d> Tmp<'d> {
     /// Creates a clone of the open file `source`, opened read-only (its mode may deny writing).
     pub fn clone_of(dir: &'d DirFd<'d>, source: &OwnedFd) -> io::Result<(Tmp<'d>, OwnedFd)> {
         Tmp::create(dir, |name| {
-            sys::fclonefileat(source.as_raw_fd(), dir.raw(), name)?;
+            sys::fclonefileat(source.as_fd(), dir.raw(), name)?;
             sys::openat(dir.raw(), name, libc::O_RDONLY | libc::O_NOFOLLOW).inspect_err(|_| {
                 let _ = sys::unlinkat(dir.raw(), name);
             })
@@ -286,13 +286,13 @@ impl From<&File> for Identity {
 
 impl Identity {
     pub fn of(fd: &OwnedFd) -> io::Result<Identity> {
-        let st = sys::fstat(fd.as_raw_fd())?;
+        let st = sys::fstat(fd.as_fd())?;
         Ok(Identity {
             ino: st.st_ino,
             ctime: sys::ctime_of(&st),
             mtime: sys::mtime_of(&st),
             size: st.st_size as u64,
-            generation: sys::gen_count(fd.as_raw_fd())?,
+            generation: sys::gen_count(fd.as_fd())?,
         })
     }
 }
@@ -326,7 +326,7 @@ struct State {
 
 impl State {
     fn read(fd: &OwnedFd) -> io::Result<State> {
-        let raw = fd.as_raw_fd();
+        let raw = fd.as_fd();
         let st = sys::fstat(raw)?;
         let generation = sys::gen_count(raw)?;
         if generation == 0 {
@@ -371,7 +371,7 @@ pub fn unsupported(reason: &'static str) -> io::Error {
     io::Error::other(Unsupported(reason))
 }
 
-fn acl_check(fd: RawFd, reason: &'static str) -> io::Result<()> {
+fn acl_check(fd: BorrowedFd<'_>, reason: &'static str) -> io::Result<()> {
     match sys::has_acl(fd) {
         Ok(false) => Ok(()),
         Ok(true) => Err(unsupported(reason)),
@@ -382,7 +382,7 @@ fn acl_check(fd: RawFd, reason: &'static str) -> io::Result<()> {
 impl Meta {
     /// Reads the metadata of an open file, refusing files whose metadata a replacement cannot keep.
     pub fn read(fd: &OwnedFd, f: &File) -> io::Result<Meta> {
-        let raw = fd.as_raw_fd();
+        let raw = fd.as_fd();
         acl_check(raw, "has an ACL")?;
         let st = sys::fstat(raw)?;
         let xattrs = if f.ext_flags & sys::EF_NO_XATTRS != 0 {
@@ -409,7 +409,7 @@ impl Meta {
     /// Applies this metadata to `fd`; `compressed` says whether the new file's data is compressed.
     /// This also removes the temporary file marker.
     pub fn apply(&self, fd: &OwnedFd, compressed: bool) -> io::Result<()> {
-        let raw = fd.as_raw_fd();
+        let raw = fd.as_fd();
         acl_check(raw, "clone source has an ACL")?;
         sys::sync_xattrs(raw, &self.xattrs)?;
         let st = sys::fstat(raw)?;
@@ -502,6 +502,7 @@ pub(crate) mod tests {
     use crate::compress::tests::{scanned, scanned_dir, tempdir};
     use std::cell::RefCell;
     use std::io::Write;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
@@ -526,7 +527,7 @@ pub(crate) mod tests {
 
     fn dir_mtime(dir: &Path) -> Timespec {
         let fd = sys::open(dir, libc::O_RDONLY).unwrap();
-        sys::mtime_of(&sys::fstat(fd.as_raw_fd()).unwrap())
+        sys::mtime_of(&sys::fstat(fd.as_fd()).unwrap())
     }
 
     /// Replaces `path` with a new file containing `new`, running `before_swap` between the last
@@ -612,14 +613,13 @@ pub(crate) mod tests {
         let dir = tempdir();
         let path = dir.join("file");
         std::fs::write(&path, b"old").unwrap();
-        let mtime = sys::mtime_of(
-            &sys::fstat(sys::open(&path, libc::O_RDONLY).unwrap().as_raw_fd()).unwrap(),
-        );
+        let mtime =
+            sys::mtime_of(&sys::fstat(sys::open(&path, libc::O_RDONLY).unwrap().as_fd()).unwrap());
         let p = path.clone();
         let (replaced, _) = replace_with(&path, b"new", move || {
             std::fs::write(&p, b"OLD").unwrap();
             let fd = sys::open(&p, libc::O_RDWR).unwrap();
-            sys::set_mtime_fd(fd.as_raw_fd(), mtime).unwrap();
+            sys::set_mtime_fd(fd.as_fd(), mtime).unwrap();
         });
 
         assert!(matches!(replaced, Replaced::KeptChanged(_)));
@@ -646,7 +646,7 @@ pub(crate) mod tests {
 
     fn macl(path: &Path) -> Option<Vec<u8>> {
         let fd = sys::open(path, libc::O_RDONLY).unwrap();
-        sys::get_xattr(fd.as_raw_fd(), sys::XATTR_MACL).ok()
+        sys::get_xattr(fd.as_fd(), sys::XATTR_MACL).ok()
     }
 
     /// A `com.apple.macl` value with one app grant.
@@ -663,13 +663,13 @@ pub(crate) mod tests {
         let path = dir.join("file");
         std::fs::write(&path, b"old").unwrap();
         let fd = sys::open(&path, libc::O_RDONLY).unwrap();
-        sys::set_xattr(fd.as_raw_fd(), c"com.apple.macl", &grant(1), 0, 0).unwrap();
+        sys::set_xattr(fd.as_fd(), c"com.apple.macl", &grant(1), 0, 0).unwrap();
         drop(fd);
         let d = dir.clone();
         let (replaced, _) = replace_with(&path, b"new", move || {
             let tmp = names(&d).into_iter().find(|n| n.starts_with(TMP_MARKER));
             let fd = sys::open(&d.join(tmp.unwrap()), libc::O_RDONLY).unwrap();
-            sys::set_xattr(fd.as_raw_fd(), c"com.apple.macl", &grant(2), 0, 0).unwrap();
+            sys::set_xattr(fd.as_fd(), c"com.apple.macl", &grant(2), 0, 0).unwrap();
         });
 
         assert!(matches!(replaced, Replaced::Clean));

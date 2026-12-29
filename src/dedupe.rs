@@ -6,7 +6,7 @@ use crate::sys;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bytes at each end of a file that are compared before the whole file. Files of the same size
@@ -39,7 +39,7 @@ enum Part {
 fn hash(scan: &Scan, f: &File, part: Part, hashed: &Hashed) -> io::Result<[u8; 32]> {
     let fd = sys::open(&scan.path(f), libc::O_RDONLY | libc::O_NOFOLLOW_ANY)?;
     replace::unchanged_fd(&fd, f.into())?;
-    sys::no_cache(fd.as_raw_fd());
+    sys::no_cache(fd.as_fd());
     let ranges = match part {
         Part::Ends if f.size > 2 * END => vec![(0, END), (f.size - END, f.size)],
         _ => vec![(0, f.size)],
@@ -55,7 +55,7 @@ fn hash(scan: &Scan, f: &File, part: Part, hashed: &Hashed) -> io::Result<[u8; 3
         let mut offset = start;
         while offset < end {
             let want = ((end - offset) as usize).min(buf.len());
-            let n = sys::pread(fd.as_raw_fd(), &mut buf[..want], offset)?;
+            let n = sys::pread(fd.as_fd(), &mut buf[..want], offset)?;
             if n == 0 {
                 break;
             }
@@ -163,7 +163,7 @@ pub fn replace_with_clone(
     // The clone is an atomic snapshot of the source. If the source is still unchanged now, the
     // clone has the content that was compared.
     replace::unchanged_fd(source, source_id)?;
-    let compressed = sys::fstat(nfd.as_raw_fd())?.st_flags & libc::UF_COMPRESSED != 0;
+    let compressed = sys::fstat(nfd.as_fd())?.st_flags & libc::UF_COMPRESSED != 0;
     meta.apply(&nfd, compressed)?;
     let before = Identity::of(&nfd)?;
     let (replaced, old) = tmp.replace(&target.name, tfd, target.into(), keep_open)?;
@@ -230,7 +230,7 @@ mod tests {
         std::fs::write(&source, vec![b'a'; 100_000]).unwrap();
         std::fs::write(&target, vec![b'a'; 100_000]).unwrap();
         let fd = sys::open(&target, libc::O_RDONLY).unwrap();
-        sys::set_xattr(fd.as_raw_fd(), c"user.test", b"value", 0, 0).unwrap();
+        sys::set_xattr(fd.as_fd(), c"user.test", b"value", 0, 0).unwrap();
         drop(fd);
         std::process::Command::new("chmod")
             .arg("444")
@@ -255,7 +255,7 @@ mod tests {
         );
         assert_eq!(before.created().unwrap(), after.created().unwrap());
         let fd = sys::open(&target, libc::O_RDONLY).unwrap();
-        let xattrs = sys::list_xattrs(fd.as_raw_fd()).unwrap();
+        let xattrs = sys::list_xattrs(fd.as_fd()).unwrap();
         assert_eq!(xattrs, vec![(c"user.test".to_owned(), b"value".to_vec())]);
         assert_eq!(
             sys::file_attrs(&target).unwrap().private_size,
