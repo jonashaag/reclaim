@@ -10,7 +10,7 @@ use crate::sys;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 
 pub const BLOCK: usize = 64 * 1024;
 const MAX_INLINE: usize = 3802 - 16;
@@ -148,31 +148,13 @@ pub struct Settings {
 fn pread_full(fd: &OwnedFd, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let mut done = 0;
     while done < buf.len() {
-        let n = unsafe {
-            libc::pread(
-                fd.as_raw_fd(),
-                buf[done..].as_mut_ptr().cast(),
-                buf.len() - done,
-                (offset + done as u64) as i64,
-            )
-        };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
+        let n = sys::pread(fd.as_fd(), &mut buf[done..], offset + done as u64)?;
         if n == 0 {
             break;
         }
-        done += n as usize;
+        done += n;
     }
     Ok(done)
-}
-
-fn no_cache(fd: &OwnedFd) {
-    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_NOCACHE, 1) };
 }
 
 pub fn allocated(bytes: u64) -> u64 {
@@ -212,7 +194,7 @@ fn sample_says_incompressible(
 pub fn prepare<'d>(dir: &'d DirFd<'d>, f: &File, s: &Settings) -> io::Result<Outcome<'d>> {
     let fd = dir.open_file(&f.name)?;
     replace::unchanged_fd(&fd, f.into())?;
-    no_cache(&fd);
+    sys::no_cache(fd.as_fd());
     let meta = Meta::read(&fd, f)?;
     let nblocks = f.size.div_ceil(BLOCK as u64);
     if f.size > u32::MAX as u64 / 2 {
@@ -269,7 +251,7 @@ pub fn prepare<'d>(dir: &'d DirFd<'d>, f: &File, s: &Settings) -> io::Result<Out
             }
             let tfd = &tmp.as_ref().unwrap().1;
             sys::set_xattr(
-                tfd.as_raw_fd(),
+                tfd.as_fd(),
                 sys::XATTR_RESOURCE_FORK,
                 &pending,
                 written_rfork as u32,
@@ -301,7 +283,7 @@ pub fn prepare<'d>(dir: &'d DirFd<'d>, f: &File, s: &Settings) -> io::Result<Out
         Some(t) => t,
         None => create_tmp(dir)?,
     };
-    let raw = tfd.as_raw_fd();
+    let raw = tfd.as_fd();
     let mut decmpfs = Vec::with_capacity(16 + MAX_INLINE);
     decmpfs.extend_from_slice(b"fpmc");
     decmpfs.extend_from_slice(&(if inline { inline_type } else { rfork_type }).to_le_bytes());
@@ -382,7 +364,7 @@ pub fn prepare<'d>(dir: &'d DirFd<'d>, f: &File, s: &Settings) -> io::Result<Out
 
 fn create_tmp<'d>(dir: &'d DirFd<'d>) -> io::Result<(Tmp<'d>, OwnedFd)> {
     let (tmp, fd) = Tmp::new_file(dir)?;
-    no_cache(&fd);
+    sys::no_cache(fd.as_fd());
     Ok((tmp, fd))
 }
 
@@ -430,7 +412,7 @@ pub(crate) mod tests {
     pub(crate) fn scanned(path: &Path) -> File {
         // `fstat` works where an ACL denies `lstat`.
         let fd = sys::open(path, libc::O_RDONLY | libc::O_NOFOLLOW).unwrap();
-        let st = sys::fstat(fd.as_raw_fd()).unwrap();
+        let st = sys::fstat(fd.as_fd()).unwrap();
         File {
             dir: 0,
             name: path.file_name().unwrap().into(),
@@ -443,7 +425,7 @@ pub(crate) mod tests {
             flags: 0,
             ctime: sys::ctime_of(&st),
             mtime: sys::mtime_of(&st),
-            generation: sys::gen_count(fd.as_raw_fd()).unwrap(),
+            generation: sys::gen_count(fd.as_fd()).unwrap(),
         }
     }
 
@@ -518,7 +500,7 @@ pub(crate) mod tests {
         assert!(compress_file(&path, &ALL).is_err());
         let fd = sys::open(&path, libc::O_RDONLY).unwrap();
         assert_eq!(
-            sys::has_acl(fd.as_raw_fd()).unwrap_err().raw_os_error(),
+            sys::has_acl(fd.as_fd()).unwrap_err().raw_os_error(),
             Some(libc::EACCES),
             "the ACL is still there"
         );

@@ -103,6 +103,7 @@ pub fn interrupted() -> bool {
 extern "C" fn on_sigint(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
     // A second Ctrl-C kills the process.
+    // SAFETY: `signal` is async-signal-safe, and `SIG_DFL` is a valid disposition for `SIGINT`.
     unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
 }
 
@@ -160,6 +161,8 @@ fn main() {
             .build_global()
             .unwrap();
     }
+    // SAFETY: `on_sigint` has the signature of a signal handler and is async-signal-safe: it only
+    // stores to a lock-free atomic and calls `signal`.
     unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t) };
 
     let free_before = sys::free_space(&args.paths[0]).unwrap_or(0);

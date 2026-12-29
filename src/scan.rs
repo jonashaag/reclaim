@@ -4,7 +4,7 @@
 use crate::sys::{self, EF_IS_PURGEABLE, EF_IS_SYNC_ROOT, SF_DATALESS, Timespec, VDIR, VREG};
 use std::collections::HashSet;
 use std::ffi::{CString, OsString};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,7 +109,7 @@ struct Shared<'a> {
 pub fn scan(roots: &[PathBuf], opts: &Options, stats: &ScanStats) -> Scan {
     let shared = Shared {
         opts,
-        uid: unsafe { libc::geteuid() },
+        uid: sys::euid(),
         walked: Mutex::new(HashSet::new()),
         dirs: Mutex::new(Vec::new()),
         files: Mutex::new(Vec::new()),
@@ -197,8 +197,9 @@ fn is_stale_tmp_name(name: &std::ffi::OsStr) -> bool {
         return false;
     };
     pid != std::process::id() as libc::pid_t
-        && unsafe { libc::kill(pid, 0) } != 0
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        && rustix::process::Pid::from_raw(pid).is_some_and(|pid| {
+            rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+        })
 }
 
 /// The name and inode of the entry `name` of the directory `dir`, if it is the regular file with
@@ -206,17 +207,17 @@ fn is_stale_tmp_name(name: &std::ffi::OsStr) -> bool {
 fn own_tmp(dir: &OwnedFd, name: &std::ffi::OsStr, ino: u64, uid: u32) -> Option<(CString, u64)> {
     let name = crate::replace::cname(name);
     let fd = sys::openat(
-        dir.as_raw_fd(),
+        dir.as_fd(),
         &name,
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
     )
     .ok()?;
-    let st = sys::fstat(fd.as_raw_fd()).ok()?;
+    let st = sys::fstat(fd.as_fd()).ok()?;
     let ours = st.st_mode & libc::S_IFMT == libc::S_IFREG
         && st.st_ino == ino
         && st.st_uid == uid
         && st.st_nlink == 1
-        && sys::has_xattr(fd.as_raw_fd(), crate::replace::TMP_XATTR);
+        && sys::has_xattr(fd.as_fd(), crate::replace::TMP_XATTR);
     ours.then_some((name, ino))
 }
 
@@ -235,7 +236,7 @@ fn walk<'s>(s: &rayon::Scope<'s>, shared: &'s Shared<'s>, path: PathBuf, parent_
             return;
         }
     };
-    let Ok(st) = sys::fstat(fd.as_raw_fd()) else {
+    let Ok(st) = sys::fstat(fd.as_fd()) else {
         shared.stats.unreadable_dirs.fetch_add(1, Ordering::Relaxed);
         return;
     };
@@ -252,7 +253,7 @@ fn walk<'s>(s: &rayon::Scope<'s>, shared: &'s Shared<'s>, path: PathBuf, parent_
     let mut stale = Vec::new();
     let stats = shared.stats;
     let res = BUF.with_borrow_mut(|buf| {
-        sys::list_dir(fd.as_raw_fd(), buf, |e| {
+        sys::list_dir(fd.as_fd(), buf, |e| {
             if e.error != 0 {
                 return;
             }
@@ -327,8 +328,8 @@ fn walk<'s>(s: &rayon::Scope<'s>, shared: &'s Shared<'s>, path: PathBuf, parent_
         if let Some(f) = tests::BEFORE_CLEANUP.lock().unwrap().take() {
             f();
         }
-        if sys::fstatat(fd.as_raw_fd(), &name).is_ok_and(|st| st.st_ino == ino) {
-            let _ = sys::unlinkat(fd.as_raw_fd(), &name);
+        if sys::fstatat(fd.as_fd(), &name).is_ok_and(|st| st.st_ino == ino) {
+            let _ = sys::unlinkat(fd.as_fd(), &name);
         }
     }
     drop(fd);
@@ -372,7 +373,7 @@ pub(crate) mod tests {
         let name = ".reclaim-tmp.99999999.0";
         std::fs::write(root.join(name), b"temporary").unwrap();
         let fd = sys::open(&root.join(name), libc::O_RDONLY).unwrap();
-        sys::set_xattr(fd.as_raw_fd(), crate::replace::TMP_XATTR, b"", 0, 0).unwrap();
+        sys::set_xattr(fd.as_fd(), crate::replace::TMP_XATTR, b"", 0, 0).unwrap();
         drop(fd);
         std::fs::write(outside.join(name), b"not ours").unwrap();
         let (r, m, o) = (root.clone(), moved.clone(), outside.clone());

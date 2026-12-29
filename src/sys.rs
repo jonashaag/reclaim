@@ -1,10 +1,15 @@
 //! Thin wrappers around the macOS APIs the tool needs: bulk directory listing with APFS clone
 //! attributes, clones, extended attributes, times and flags, and libcompression.
+//!
+//! Calls go through `std` or `rustix` where these cover them. The `unsafe` code left here is for
+//! those that neither covers.
 
+use rustix::fs;
 use std::ffi::{CStr, CString, OsStr, c_void};
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub const ATTR_CMN_ERROR: u32 = 0x2000_0000;
@@ -124,13 +129,20 @@ impl Cursor<'_> {
 }
 
 /// Lists a directory with `getattrlistbulk`, calling `f` for every entry.
-pub fn list_dir(dirfd: RawFd, buf: &mut [u8], mut f: impl FnMut(EntryAttrs)) -> io::Result<()> {
+pub fn list_dir(
+    dirfd: BorrowedFd,
+    buf: &mut [u8],
+    mut f: impl FnMut(EntryAttrs),
+) -> io::Result<()> {
     let mut al = attrlist(BULK_COMMON, BULK_FILE, BULK_EXT);
     let options = (libc::FSOPT_PACK_INVAL_ATTRS | libc::FSOPT_ATTR_CMN_EXTENDED) as u64;
     loop {
+        // SAFETY: `al` is a valid attribute list, and the kernel writes at most `buf.len()` bytes to
+        // `buf`, without requiring an alignment. Both outlive the call. The entries are parsed with
+        // bounds checks below.
         let n = unsafe {
             libc::getattrlistbulk(
-                dirfd,
+                dirfd.as_raw_fd(),
                 (&raw mut al).cast(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
@@ -198,6 +210,63 @@ pub fn list_dir(dirfd: RawFd, buf: &mut [u8], mut f: impl FnMut(EntryAttrs)) -> 
     }
 }
 
+/// Reads the attributes `al` of `path`, without following a final symlink.
+fn getattrlist<const N: usize>(path: &Path, mut al: libc::attrlist) -> io::Result<[u8; N]> {
+    let c = cstr(path);
+    let mut buf = [0u8; N];
+    let options =
+        libc::FSOPT_PACK_INVAL_ATTRS | libc::FSOPT_ATTR_CMN_EXTENDED | libc::FSOPT_NOFOLLOW;
+    // SAFETY: `c` is NUL-terminated, `al` is a valid attribute list, and the kernel writes at most
+    // `buf.len()` bytes to `buf`, without requiring an alignment. All three outlive the call.
+    check(unsafe {
+        libc::getattrlist(
+            c.as_ptr(),
+            (&raw mut al).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            options,
+        )
+    })?;
+    Ok(buf)
+}
+
+/// Reads the attributes `al` of the open file `fd`.
+fn fgetattrlist<const N: usize>(
+    fd: BorrowedFd,
+    mut al: libc::attrlist,
+    options: u32,
+) -> io::Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    // SAFETY: `al` is a valid attribute list, and the kernel writes at most `buf.len()` bytes to
+    // `buf`, without requiring an alignment. Both outlive the call.
+    check(unsafe {
+        libc::fgetattrlist(
+            fd.as_raw_fd(),
+            (&raw mut al).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            options,
+        )
+    })?;
+    Ok(buf)
+}
+
+/// Sets the attributes `attrs` of the open file `fd`, which must all be times, to `times`.
+fn set_time_attrs(fd: BorrowedFd, attrs: u32, times: &mut [libc::timespec]) -> io::Result<()> {
+    let mut al = attrlist(attrs, 0, 0);
+    // SAFETY: `al` is a valid attribute list, and the kernel reads at most `size_of_val(times)`
+    // bytes from `times`, which has no padding. Both outlive the call.
+    check(unsafe {
+        libc::fsetattrlist(
+            fd.as_raw_fd(),
+            (&raw mut al).cast(),
+            times.as_mut_ptr().cast(),
+            size_of_val(times),
+            0,
+        )
+    })
+}
+
 /// Attributes of a single file, including the two that are too slow to list for every file.
 #[derive(Clone, Copy, Debug)]
 pub struct FileAttrs {
@@ -217,60 +286,23 @@ fn file_attrs_list() -> libc::attrlist {
 }
 
 pub fn file_attrs(path: &Path) -> io::Result<FileAttrs> {
-    let mut al = file_attrs_list();
-    let mut buf = [0u8; 128];
-    let options =
-        libc::FSOPT_PACK_INVAL_ATTRS | libc::FSOPT_ATTR_CMN_EXTENDED | libc::FSOPT_NOFOLLOW;
-    let c = cstr(path);
-    check(unsafe {
-        libc::getattrlist(
-            c.as_ptr(),
-            (&raw mut al).cast(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            options,
-        )
-    })?;
-    parse_file_attrs(&buf)
+    parse_file_attrs(&getattrlist::<128>(path, file_attrs_list())?)
 }
 
 /// Like [`file_attrs`], for an open file, which may already be unlinked.
-pub fn fd_file_attrs(fd: RawFd) -> io::Result<FileAttrs> {
-    let mut al = file_attrs_list();
-    let mut buf = [0u8; 128];
+pub fn fd_file_attrs(fd: BorrowedFd) -> io::Result<FileAttrs> {
     let options = libc::FSOPT_PACK_INVAL_ATTRS | libc::FSOPT_ATTR_CMN_EXTENDED;
-    check(unsafe {
-        libc::fgetattrlist(
-            fd,
-            (&raw mut al).cast(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            options,
-        )
-    })?;
-    parse_file_attrs(&buf)
+    parse_file_attrs(&fgetattrlist::<128>(fd, file_attrs_list(), options)?)
 }
 
 /// The extended flags (`EF_*`) of `path`, without following a final symlink.
 pub fn ext_flags(path: &Path) -> io::Result<u64> {
-    let mut al = attrlist(
+    let al = attrlist(
         libc::ATTR_CMN_RETURNED_ATTRS,
         0,
         libc::ATTR_CMNEXT_EXT_FLAGS,
     );
-    let mut buf = [0u8; 64];
-    let options =
-        libc::FSOPT_PACK_INVAL_ATTRS | libc::FSOPT_ATTR_CMN_EXTENDED | libc::FSOPT_NOFOLLOW;
-    let c = cstr(path);
-    check(unsafe {
-        libc::getattrlist(
-            c.as_ptr(),
-            (&raw mut al).cast(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            options,
-        )
-    })?;
+    let buf = getattrlist::<64>(path, al)?;
     Ok(Cursor {
         buf: &buf,
         pos: 4 + 20,
@@ -280,23 +312,14 @@ pub fn ext_flags(path: &Path) -> io::Result<u64> {
 
 /// The generation count of the open file `fd`. Equal non-zero values mean identical data, and it
 /// is 0 while a process has the file mapped for writing.
-pub fn gen_count(fd: RawFd) -> io::Result<u32> {
-    let mut al = attrlist(
+pub fn gen_count(fd: BorrowedFd) -> io::Result<u32> {
+    let al = attrlist(
         libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_GEN_COUNT,
         0,
         0,
     );
-    let mut buf = [0u8; 64];
     let options = libc::FSOPT_PACK_INVAL_ATTRS | libc::FSOPT_ATTR_CMN_EXTENDED;
-    check(unsafe {
-        libc::fgetattrlist(
-            fd,
-            (&raw mut al).cast(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            options,
-        )
-    })?;
+    let buf = fgetattrlist::<64>(fd, al, options)?;
     let mut c = Cursor { buf: &buf, pos: 4 };
     if c.u32() & libc::ATTR_CMN_GEN_COUNT == 0 {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
@@ -314,14 +337,15 @@ fn parse_file_attrs(buf: &[u8]) -> io::Result<FileAttrs> {
     })
 }
 
+/// Opens an existing file; `flags` must not contain `O_CREAT`.
 pub fn open(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
-    let c = cstr(path);
-    let fd = unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC, 0o600 as libc::c_uint) };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
+    let access = flags & libc::O_ACCMODE;
+    let file = std::fs::OpenOptions::new()
+        .read(access != libc::O_WRONLY)
+        .write(access != libc::O_RDONLY)
+        .custom_flags(flags)
+        .open(path)?;
+    Ok(file.into())
 }
 
 /// Times that `rename` over a file would otherwise change or lose.
@@ -338,18 +362,9 @@ const TIMES_ATTRS: u32 = libc::ATTR_CMN_CRTIME
     | libc::ATTR_CMN_ACCTIME
     | libc::ATTR_CMN_ADDEDTIME;
 
-pub fn get_times(fd: RawFd) -> io::Result<Times> {
-    let mut al = attrlist(libc::ATTR_CMN_RETURNED_ATTRS | TIMES_ATTRS, 0, 0);
-    let mut buf = [0u8; 128];
-    check(unsafe {
-        libc::fgetattrlist(
-            fd,
-            (&raw mut al).cast(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            libc::FSOPT_PACK_INVAL_ATTRS,
-        )
-    })?;
+pub fn get_times(fd: BorrowedFd) -> io::Result<Times> {
+    let al = attrlist(libc::ATTR_CMN_RETURNED_ATTRS | TIMES_ATTRS, 0, 0);
+    let buf = fgetattrlist::<128>(fd, al, libc::FSOPT_PACK_INVAL_ATTRS)?;
     let mut c = Cursor {
         buf: &buf,
         pos: 4 + 20,
@@ -362,37 +377,18 @@ pub fn get_times(fd: RawFd) -> io::Result<Times> {
     })
 }
 
-pub fn set_times(fd: RawFd, t: &Times) -> io::Result<()> {
-    let mut al = attrlist(TIMES_ATTRS, 0, 0);
-    let mut buf = [
+pub fn set_times(fd: BorrowedFd, t: &Times) -> io::Result<()> {
+    let mut times = [
         t.crtime.to_libc(),
         t.mtime.to_libc(),
         t.atime.to_libc(),
         t.addedtime.to_libc(),
     ];
-    check(unsafe {
-        libc::fsetattrlist(
-            fd,
-            (&raw mut al).cast(),
-            buf.as_mut_ptr().cast(),
-            size_of_val(&buf),
-            0,
-        )
-    })
+    set_time_attrs(fd, TIMES_ATTRS, &mut times)
 }
 
-pub fn set_mtime_fd(fd: RawFd, mtime: Timespec) -> io::Result<()> {
-    let mut al = attrlist(libc::ATTR_CMN_MODTIME, 0, 0);
-    let mut buf = [mtime.to_libc()];
-    check(unsafe {
-        libc::fsetattrlist(
-            fd,
-            (&raw mut al).cast(),
-            buf.as_mut_ptr().cast(),
-            size_of_val(&buf),
-            0,
-        )
-    })
+pub fn set_mtime_fd(fd: BorrowedFd, mtime: Timespec) -> io::Result<()> {
+    set_time_attrs(fd, libc::ATTR_CMN_MODTIME, &mut [mtime.to_libc()])
 }
 
 pub fn mtime_of(st: &libc::stat) -> Timespec {
@@ -402,89 +398,94 @@ pub fn mtime_of(st: &libc::stat) -> Timespec {
     }
 }
 
-const CLONE_NOFOLLOW: u32 = 0x1;
-const CLONE_NOOWNERCOPY: u32 = 0x2;
-
-pub fn openat(dirfd: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
-    let fd = unsafe {
-        libc::openat(
-            dirfd,
-            name.as_ptr(),
-            flags | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
+pub fn openat(dirfd: BorrowedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    let flags = fs::OFlags::from_bits_retain(flags as u32) | fs::OFlags::CLOEXEC;
+    Ok(fs::openat(
+        dirfd,
+        name,
+        flags,
+        fs::Mode::from_raw_mode(0o600),
+    )?)
 }
 
 /// `lstat` of the entry `name` in the directory `dirfd`.
-pub fn fstatat(dirfd: RawFd, name: &CStr) -> io::Result<libc::stat> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    check(unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
-    Ok(st)
+pub fn fstatat(dirfd: BorrowedFd, name: &CStr) -> io::Result<libc::stat> {
+    Ok(fs::statat(dirfd, name, fs::AtFlags::SYMLINK_NOFOLLOW)?)
 }
 
 /// Clones the open file `src` to a new entry `name` in the directory `dirfd`.
-pub fn fclonefileat(src: RawFd, dirfd: RawFd, name: &CStr) -> io::Result<()> {
-    check(unsafe {
-        libc::fclonefileat(
-            src,
-            dirfd,
-            name.as_ptr(),
-            CLONE_NOFOLLOW | CLONE_NOOWNERCOPY,
-        )
-    })
+pub fn fclonefileat(src: BorrowedFd, dirfd: BorrowedFd, name: &CStr) -> io::Result<()> {
+    let flags = fs::CloneFlags::NOFOLLOW | fs::CloneFlags::NOOWNERCOPY;
+    Ok(fs::fclonefileat(src, dirfd, name, flags)?)
 }
 
 /// Atomically exchanges the entries `a` and `b` of the directory `dirfd`.
-pub fn swap(dirfd: RawFd, a: &CStr, b: &CStr) -> io::Result<()> {
-    check(unsafe { libc::renameatx_np(dirfd, a.as_ptr(), dirfd, b.as_ptr(), libc::RENAME_SWAP) })
+pub fn swap(dirfd: BorrowedFd, a: &CStr, b: &CStr) -> io::Result<()> {
+    Ok(fs::renameat_with(
+        dirfd,
+        a,
+        dirfd,
+        b,
+        fs::RenameFlags::EXCHANGE,
+    )?)
 }
 
 /// Renames `from` to `to` in the directory `dirfd`, failing if `to` exists.
-pub fn rename_excl(dirfd: RawFd, from: &CStr, to: &CStr) -> io::Result<()> {
-    check(unsafe {
-        libc::renameatx_np(dirfd, from.as_ptr(), dirfd, to.as_ptr(), libc::RENAME_EXCL)
-    })
+pub fn rename_excl(dirfd: BorrowedFd, from: &CStr, to: &CStr) -> io::Result<()> {
+    Ok(fs::renameat_with(
+        dirfd,
+        from,
+        dirfd,
+        to,
+        fs::RenameFlags::NOREPLACE,
+    )?)
 }
 
-pub fn unlinkat(dirfd: RawFd, name: &CStr) -> io::Result<()> {
-    check(unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) })
+pub fn unlinkat(dirfd: BorrowedFd, name: &CStr) -> io::Result<()> {
+    Ok(fs::unlinkat(dirfd, name, fs::AtFlags::empty())?)
 }
 
 /// Hands the data written to `fd` to the drive, which may still reorder it with later writes.
-pub fn fsync(fd: RawFd) -> io::Result<()> {
-    check(unsafe { libc::fsync(fd) })
+pub fn fsync(fd: BorrowedFd) -> io::Result<()> {
+    Ok(fs::fsync(fd)?)
 }
 
 /// Makes sure that the data written to `fd` reaches the disk before any later write.
-pub fn barrier_fsync(fd: RawFd) -> io::Result<()> {
-    if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == -1 {
+pub fn barrier_fsync(fd: BorrowedFd) -> io::Result<()> {
+    // SAFETY: `F_BARRIERFSYNC` takes no argument, and `fd` is open for as long as it is borrowed.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_BARRIERFSYNC) } == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-pub fn fchflags(fd: RawFd, flags: u32) -> io::Result<()> {
-    check(unsafe { libc::fchflags(fd, flags) })
+pub fn fchflags(fd: BorrowedFd, flags: u32) -> io::Result<()> {
+    // SAFETY: Takes no pointers, and `fd` is open for as long as it is borrowed.
+    check(unsafe { libc::fchflags(fd.as_raw_fd(), flags) })
 }
 
-pub fn fchmod(fd: RawFd, mode: u32) -> io::Result<()> {
-    check(unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) })
+pub fn fchmod(fd: BorrowedFd, mode: u32) -> io::Result<()> {
+    Ok(fs::fchmod(
+        fd,
+        fs::Mode::from_raw_mode((mode & 0o7777) as libc::mode_t),
+    )?)
 }
 
-pub fn fchown(fd: RawFd, uid: u32, gid: u32) -> io::Result<()> {
-    check(unsafe { libc::fchown(fd, uid, gid) })
+/// Keeps the data that `fd` reads and writes out of the page cache. This is only a hint, so a
+/// failure is ignored.
+pub fn no_cache(fd: BorrowedFd) {
+    let _ = fs::fcntl_nocache(fd, true);
 }
 
-pub fn fstat(fd: RawFd) -> io::Result<libc::stat> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    check(unsafe { libc::fstat(fd, &mut st) })?;
-    Ok(st)
+/// Reads up to `buf.len()` bytes at `offset`. Returns 0 at the end of the file.
+pub fn pread(fd: BorrowedFd, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    Ok(rustix::io::retry_on_intr(|| {
+        rustix::io::pread(fd, &mut *buf, offset)
+    })?)
+}
+
+pub fn fstat(fd: BorrowedFd) -> io::Result<libc::stat> {
+    Ok(fs::fstat(fd)?)
 }
 
 pub fn ctime_of(st: &libc::stat) -> Timespec {
@@ -494,16 +495,18 @@ pub fn ctime_of(st: &libc::stat) -> Timespec {
     }
 }
 
+// SAFETY: The signatures match `sys/acl.h`, where `acl_t` is a pointer and `acl_type_t` an enum with
+// the size of an `int`. `acl_get_fd_np` is safe to call, because it takes no pointers.
 unsafe extern "C" {
-    fn acl_get_fd_np(fd: libc::c_int, ty: libc::c_int) -> *mut c_void;
+    safe fn acl_get_fd_np(fd: libc::c_int, ty: libc::c_int) -> *mut c_void;
     fn acl_free(obj: *mut c_void) -> libc::c_int;
 }
 const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
 
 /// Whether `fd` has an extended ACL. Fails if the ACL cannot be read, e.g. when an ACL denies
 /// `readsecurity`, since a file with unknown protections cannot be replaced safely.
-pub fn has_acl(fd: RawFd) -> io::Result<bool> {
-    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+pub fn has_acl(fd: BorrowedFd) -> io::Result<bool> {
+    let acl = acl_get_fd_np(fd.as_raw_fd(), ACL_TYPE_EXTENDED);
     if acl.is_null() {
         let e = io::Error::last_os_error();
         return if e.raw_os_error() == Some(libc::ENOENT) {
@@ -512,6 +515,7 @@ pub fn has_acl(fd: RawFd) -> io::Result<bool> {
             Err(e)
         };
     }
+    // SAFETY: `acl` is a non-null ACL from `acl_get_fd_np`. It is freed only here and not used again.
     unsafe { acl_free(acl) };
     Ok(true)
 }
@@ -529,26 +533,34 @@ pub const XATTR_PROVENANCE: &CStr = c"com.apple.provenance";
 pub const XATTR_MACL: &CStr = c"com.apple.macl";
 
 /// Whether the open file `fd` has the extended attribute `name`.
-pub fn has_xattr(fd: RawFd, name: &CStr) -> bool {
-    unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) >= 0 }
+pub fn has_xattr(fd: BorrowedFd, name: &CStr) -> bool {
+    xattr_size(fd, name).is_ok()
 }
 
-pub fn list_xattrs(fd: RawFd) -> io::Result<Xattrs> {
+fn xattr_size(fd: BorrowedFd, name: &CStr) -> io::Result<usize> {
+    Ok(fs::fgetxattr_query(fd, name)?)
+}
+
+/// The value of the extended attribute `name` of the open file `fd`.
+pub fn get_xattr(fd: BorrowedFd, name: &CStr) -> io::Result<Vec<u8>> {
+    // rustix reports an empty value for an empty buffer, even if the attribute is no longer empty.
+    let mut value = vec![0u8; xattr_size(fd, name)? + 1];
+    let n = fs::fgetxattr(fd, name, &mut value[..])?;
+    value.truncate(n);
+    Ok(value)
+}
+
+pub fn list_xattrs(fd: BorrowedFd) -> io::Result<Xattrs> {
     let mut names = vec![0u8; 1024];
     let len = loop {
-        let n = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len(), 0) };
-        if n >= 0 {
-            break n as usize;
+        match fs::flistxattr(fd, &mut names[..]) {
+            Ok(n) => break n,
+            Err(rustix::io::Errno::RANGE) => {
+                let need = fs::flistxattr_query(fd)?;
+                names.resize(need + 1, 0);
+            }
+            Err(e) => return Err(e.into()),
         }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ERANGE) {
-            return Err(err);
-        }
-        let need = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, 0) };
-        if need < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        names.resize(need as usize + 1, 0);
     };
     let mut out = Vec::new();
     for name in names[..len].split(|&b| b == 0).filter(|n| !n.is_empty()) {
@@ -556,25 +568,7 @@ pub fn list_xattrs(fd: RawFd) -> io::Result<Xattrs> {
         if name.as_c_str() == XATTR_PROVENANCE || name.as_c_str() == XATTR_MACL {
             continue;
         }
-        let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
-        if size < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut value = vec![0u8; size as usize];
-        let n = unsafe {
-            libc::fgetxattr(
-                fd,
-                name.as_ptr(),
-                value.as_mut_ptr().cast(),
-                value.len(),
-                0,
-                0,
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        value.truncate(n as usize);
+        let value = get_xattr(fd, &name)?;
         out.push((name, value));
     }
     out.sort();
@@ -582,15 +576,17 @@ pub fn list_xattrs(fd: RawFd) -> io::Result<Xattrs> {
 }
 
 pub fn set_xattr(
-    fd: RawFd,
+    fd: BorrowedFd,
     name: &CStr,
     value: &[u8],
     position: u32,
     options: libc::c_int,
 ) -> io::Result<()> {
+    // SAFETY: `name` is NUL-terminated, the kernel reads `value.len()` bytes from `value`, and both
+    // outlive the call.
     check(unsafe {
         libc::fsetxattr(
-            fd,
+            fd.as_raw_fd(),
             name.as_ptr(),
             value.as_ptr().cast(),
             value.len(),
@@ -600,12 +596,12 @@ pub fn set_xattr(
     })
 }
 
-pub fn remove_xattr(fd: RawFd, name: &CStr) -> io::Result<()> {
-    check(unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) })
+pub fn remove_xattr(fd: BorrowedFd, name: &CStr) -> io::Result<()> {
+    Ok(fs::fremovexattr(fd, name)?)
 }
 
 /// Makes the visible extended attributes of `fd` equal to `want`.
-pub fn sync_xattrs(fd: RawFd, want: &Xattrs) -> io::Result<()> {
+pub fn sync_xattrs(fd: BorrowedFd, want: &Xattrs) -> io::Result<()> {
     let have = list_xattrs(fd)?;
     for (name, _) in &have {
         if !want.iter().any(|(n, _)| n == name) {
@@ -621,15 +617,16 @@ pub fn sync_xattrs(fd: RawFd, want: &Xattrs) -> io::Result<()> {
 }
 
 pub fn free_space(path: &Path) -> io::Result<u64> {
-    let c = cstr(path);
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    check(unsafe { libc::statfs(c.as_ptr(), &mut st) })?;
+    let st = fs::statfs(path)?;
     Ok(st.f_bavail * st.f_bsize as u64)
 }
 
+// SAFETY: The signatures match `compression.h`, where `compression_algorithm` is an enum with the size
+// of an `int`. `compression_encode_scratch_buffer_size` is safe to call, because it only maps the
+// algorithm to a size.
 #[link(name = "compression")]
 unsafe extern "C" {
-    fn compression_encode_scratch_buffer_size(alg: u32) -> usize;
+    safe fn compression_encode_scratch_buffer_size(alg: u32) -> usize;
     fn compression_encode_buffer(
         dst: *mut u8,
         dst_size: usize,
@@ -641,11 +638,17 @@ unsafe extern "C" {
 }
 
 pub fn encode_scratch_size(alg: u32) -> usize {
-    unsafe { compression_encode_scratch_buffer_size(alg) }
+    compression_encode_scratch_buffer_size(alg)
 }
 
 /// Compresses `src` into `dst` and returns the compressed length, or 0 if it does not fit.
+///
+/// Panics if `scratch` is smaller than [`encode_scratch_size`].
 pub fn encode(alg: u32, dst: &mut [u8], src: &[u8], scratch: &mut [u8]) -> usize {
+    // libcompression does not get the length of `scratch`, so it would write past a shorter one.
+    assert!(scratch.len() >= encode_scratch_size(alg));
+    // SAFETY: The pointers and lengths of `dst` and `src` come from slices, and `scratch` is large
+    // enough for `alg`. The borrows keep all three alive and rule out that they overlap.
     unsafe {
         compression_encode_buffer(
             dst.as_mut_ptr(),
@@ -658,13 +661,17 @@ pub fn encode(alg: u32, dst: &mut [u8], src: &[u8], scratch: &mut [u8]) -> usize
     }
 }
 
+/// `struct proc_fdinfo` from `sys/proc_info.h`.
 #[repr(C)]
+#[derive(Clone, Default)]
 struct ProcFdInfo {
     fd: i32,
     fdtype: u32,
 }
 
+/// `struct proc_fileinfo` from `sys/proc_info.h`.
 #[repr(C)]
+#[derive(Default)]
 struct ProcFileInfo {
     openflags: u32,
     status: u32,
@@ -673,7 +680,9 @@ struct ProcFileInfo {
     guardflags: u32,
 }
 
+/// `struct vnode_fdinfo` from `sys/proc_info.h`.
 #[repr(C)]
+#[derive(Default)]
 struct VnodeFdInfo {
     pfi: ProcFileInfo,
     pvi: libc::vnode_info,
@@ -689,12 +698,18 @@ pub struct OpenForWriting {
     pub uninspected: usize,
 }
 
+/// The effective user ID of this process.
+pub fn euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
 /// Lists the files that processes this user can inspect (those of the same user, without root)
 /// have open for writing.
 pub fn files_open_for_writing() -> OpenForWriting {
     let mut out = std::collections::HashSet::new();
     let mut uninspected = 0;
-    let uid = unsafe { libc::geteuid() };
+    let uid = euid();
+    // SAFETY: With a null buffer, the function only returns the number of processes.
     let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if n <= 0 {
         return OpenForWriting {
@@ -703,8 +718,13 @@ pub fn files_open_for_writing() -> OpenForWriting {
         };
     }
     let mut pids = vec![0i32; n as usize + 64];
+    // SAFETY: The kernel writes at most the given number of bytes, the size of `pids`, to `pids`,
+    // which outlives the call.
     let n = unsafe {
-        libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as libc::c_int)
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            size_of_val(pids.as_slice()) as libc::c_int,
+        )
     };
     let mut fds: Vec<ProcFdInfo> = Vec::new();
     for &pid in &pids[..n.max(0) as usize] {
@@ -713,33 +733,40 @@ pub fn files_open_for_writing() -> OpenForWriting {
                 uninspected += 1;
             }
         };
+        // SAFETY: With a null buffer, the kernel only returns the size.
         let size =
             unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
         if size <= 0 {
             failed();
             continue;
         }
-        fds.clear();
-        fds.reserve(size as usize / size_of::<ProcFdInfo>() + 32);
+        fds.resize(
+            size as usize / size_of::<ProcFdInfo>() + 32,
+            ProcFdInfo::default(),
+        );
+        // SAFETY: The kernel writes at most the given number of bytes, the size of `fds`, to `fds`,
+        // which outlives the call. `ProcFdInfo` has the layout of the entries and consists of
+        // integers, so whatever the kernel writes is valid.
         let size = unsafe {
             libc::proc_pidinfo(
                 pid,
                 libc::PROC_PIDLISTFDS,
                 0,
                 fds.as_mut_ptr().cast(),
-                (fds.capacity() * size_of::<ProcFdInfo>()) as libc::c_int,
+                size_of_val(fds.as_slice()) as libc::c_int,
             )
         };
         if size <= 0 {
             failed();
             continue;
         }
-        unsafe { fds.set_len(size as usize / size_of::<ProcFdInfo>()) };
-        for fd in &fds {
+        for fd in &fds[..size as usize / size_of::<ProcFdInfo>()] {
             if fd.fdtype != libc::PROX_FDTYPE_VNODE as u32 {
                 continue;
             }
-            let mut info: VnodeFdInfo = unsafe { std::mem::zeroed() };
+            let mut info = VnodeFdInfo::default();
+            // SAFETY: The kernel writes at most the given number of bytes, the size of `info`, to
+            // `info`, which outlives the call and has the layout that belongs to this flavor.
             let got = unsafe {
                 libc::proc_pidfdinfo(
                     pid,
@@ -765,8 +792,10 @@ pub fn files_open_for_writing() -> OpenForWriting {
 }
 
 fn process_uid(pid: libc::pid_t) -> Option<u32> {
-    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let mut info = libc::proc_bsdshortinfo::default();
     let size = size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    // SAFETY: The kernel writes at most `size` bytes, the size of `info`, to `info`, which outlives
+    // the call and has the layout that belongs to this flavor.
     let got = unsafe {
         libc::proc_pidinfo(
             pid,
