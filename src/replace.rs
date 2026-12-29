@@ -414,7 +414,7 @@ impl Meta {
         sys::sync_xattrs(raw, &self.xattrs)?;
         let st = sys::fstat(raw)?;
         if st.st_uid != self.uid || st.st_gid != self.gid {
-            sys::fchown(raw, self.uid, self.gid)?;
+            std::os::unix::fs::fchown(fd, Some(self.uid), Some(self.gid))?;
         }
         let compressed_flag = if compressed { libc::UF_COMPRESSED } else { 0 };
         let flags = (self.flags & !libc::UF_COMPRESSED) | compressed_flag;
@@ -646,18 +646,7 @@ pub(crate) mod tests {
 
     fn macl(path: &Path) -> Option<Vec<u8>> {
         let fd = sys::open(path, libc::O_RDONLY).unwrap();
-        let mut value = vec![0u8; 1024];
-        let n = unsafe {
-            libc::fgetxattr(
-                fd.as_raw_fd(),
-                c"com.apple.macl".as_ptr(),
-                value.as_mut_ptr().cast(),
-                value.len(),
-                0,
-                0,
-            )
-        };
-        (n >= 0).then(|| value[..n as usize].to_vec())
+        sys::get_xattr(fd.as_raw_fd(), sys::XATTR_MACL).ok()
     }
 
     /// A `com.apple.macl` value with one app grant.
@@ -750,6 +739,8 @@ pub(crate) mod tests {
         std::fs::write(&path, b"old").unwrap();
         let f = scanned(&path);
         let fd = sys::open(&path, libc::O_RDWR).unwrap();
+        // SAFETY: Without `MAP_FIXED`, the kernel picks a free address, so the new mapping cannot
+        // replace existing memory.
         let map = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -762,6 +753,8 @@ pub(crate) mod tests {
         };
         assert_ne!(map, libc::MAP_FAILED);
         drop(fd);
+        // SAFETY: The mapping succeeded, is writable and at least one byte long, the file has 3 bytes,
+        // and no reference to the mapped memory exists.
         unsafe { map.cast::<u8>().write_volatile(b'O') };
 
         let dirs = scanned_dir(&path);
@@ -771,6 +764,7 @@ pub(crate) mod tests {
         let (t, tfd) = Tmp::new_file(&dir).unwrap();
         std::fs::File::from(tfd).write_all(b"new").unwrap();
         let res = t.replace(&f.name, orig, (&f).into(), false);
+        // SAFETY: `map` is the mapping of this length from above, and it is not used again.
         unsafe { libc::munmap(map, 3) };
 
         assert!(res.is_err_and(|e| e.get_ref().is_some_and(|e| e.is::<Unsupported>())));

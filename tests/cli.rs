@@ -44,6 +44,8 @@ fn random(len: usize) -> Vec<u8> {
 fn xattrs(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     let c = CString::new(path.as_os_str().as_bytes()).unwrap();
     let mut names = vec![0u8; 4096];
+    // SAFETY: `c` is NUL-terminated, the kernel writes at most `names.len()` bytes to `names`, and
+    // both outlive the call.
     let n = unsafe {
         libc::listxattr(
             c.as_ptr(),
@@ -59,6 +61,8 @@ fn xattrs(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     {
         let cn = CString::new(name).unwrap();
         let mut v = vec![0u8; 65536];
+        // SAFETY: `c` and `cn` are NUL-terminated, the kernel writes at most `v.len()` bytes to `v`,
+        // and all three outlive the call.
         let m = unsafe {
             libc::getxattr(
                 c.as_ptr(),

@@ -39,7 +39,7 @@ enum Part {
 fn hash(scan: &Scan, f: &File, part: Part, hashed: &Hashed) -> io::Result<[u8; 32]> {
     let fd = sys::open(&scan.path(f), libc::O_RDONLY | libc::O_NOFOLLOW_ANY)?;
     replace::unchanged_fd(&fd, f.into())?;
-    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_NOCACHE, 1) };
+    sys::no_cache(fd.as_raw_fd());
     let ranges = match part {
         Part::Ends if f.size > 2 * END => vec![(0, END), (f.size - END, f.size)],
         _ => vec![(0, f.size)],
@@ -55,20 +55,11 @@ fn hash(scan: &Scan, f: &File, part: Part, hashed: &Hashed) -> io::Result<[u8; 3
         let mut offset = start;
         while offset < end {
             let want = ((end - offset) as usize).min(buf.len());
-            let n = unsafe {
-                libc::pread(fd.as_raw_fd(), buf.as_mut_ptr().cast(), want, offset as i64)
-            };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
-            }
+            let n = sys::pread(fd.as_raw_fd(), &mut buf[..want], offset)?;
             if n == 0 {
                 break;
             }
-            hasher.update(&buf[..n as usize]);
+            hasher.update(&buf[..n]);
             offset += n as u64;
             hashed.bytes.fetch_add(n as u64, Ordering::Relaxed);
         }

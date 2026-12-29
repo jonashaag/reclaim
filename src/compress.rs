@@ -148,31 +148,13 @@ pub struct Settings {
 fn pread_full(fd: &OwnedFd, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let mut done = 0;
     while done < buf.len() {
-        let n = unsafe {
-            libc::pread(
-                fd.as_raw_fd(),
-                buf[done..].as_mut_ptr().cast(),
-                buf.len() - done,
-                (offset + done as u64) as i64,
-            )
-        };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
+        let n = sys::pread(fd.as_raw_fd(), &mut buf[done..], offset + done as u64)?;
         if n == 0 {
             break;
         }
-        done += n as usize;
+        done += n;
     }
     Ok(done)
-}
-
-fn no_cache(fd: &OwnedFd) {
-    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_NOCACHE, 1) };
 }
 
 pub fn allocated(bytes: u64) -> u64 {
@@ -212,7 +194,7 @@ fn sample_says_incompressible(
 pub fn prepare<'d>(dir: &'d DirFd<'d>, f: &File, s: &Settings) -> io::Result<Outcome<'d>> {
     let fd = dir.open_file(&f.name)?;
     replace::unchanged_fd(&fd, f.into())?;
-    no_cache(&fd);
+    sys::no_cache(fd.as_raw_fd());
     let meta = Meta::read(&fd, f)?;
     let nblocks = f.size.div_ceil(BLOCK as u64);
     if f.size > u32::MAX as u64 / 2 {
@@ -382,7 +364,7 @@ pub fn prepare<'d>(dir: &'d DirFd<'d>, f: &File, s: &Settings) -> io::Result<Out
 
 fn create_tmp<'d>(dir: &'d DirFd<'d>) -> io::Result<(Tmp<'d>, OwnedFd)> {
     let (tmp, fd) = Tmp::new_file(dir)?;
-    no_cache(&fd);
+    sys::no_cache(fd.as_raw_fd());
     Ok((tmp, fd))
 }
 

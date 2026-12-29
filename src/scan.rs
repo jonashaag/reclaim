@@ -109,7 +109,7 @@ struct Shared<'a> {
 pub fn scan(roots: &[PathBuf], opts: &Options, stats: &ScanStats) -> Scan {
     let shared = Shared {
         opts,
-        uid: unsafe { libc::geteuid() },
+        uid: sys::euid(),
         walked: Mutex::new(HashSet::new()),
         dirs: Mutex::new(Vec::new()),
         files: Mutex::new(Vec::new()),
@@ -197,6 +197,7 @@ fn is_stale_tmp_name(name: &std::ffi::OsStr) -> bool {
         return false;
     };
     pid != std::process::id() as libc::pid_t
+        // SAFETY: Takes no pointers, and signal 0 only checks whether the process exists.
         && unsafe { libc::kill(pid, 0) } != 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
